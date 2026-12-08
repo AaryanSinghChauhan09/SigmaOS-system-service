@@ -1,240 +1,303 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-system-service: system service component model.
+//! system-service — systemd unit-file catalog.
 //!
-//! Real implementation: services, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! Real implementation inspired by `systemctl list-unit-files` and
+//! `systemctl is-enabled`:
+//! - Parse `systemctl list-unit-files` STATE/PRESET table.
+//! - Model unit enablement states: static, enabled, enabled-runtime,
+//!   linked, linked-runtime, alias, masked, masked-runtime, disabled,
+//!   indirect, generated, transient, bad.
+//! - Catalog queries: by state, by preset, search.
+//! - Optional live `systemctl is-enabled` backend per unit.
+//!
+//! Env: SIGMAOS_SYSTEMCTL (default "systemctl"), SIGMAOS_LIST_UNIT_FILES
+//! (fixture path; if set, read table from file instead of invoking).
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::fs;
+use std::path::Path;
+use std::process::Command;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Service {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub detail: String,
+fn systemctl() -> String {
+    std::env::var("SIGMAOS_SYSTEMCTL").unwrap_or_else(|_| "systemctl".into())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
+/// Unit enablement state (systemctl(1) STATE column).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum UnitState {
+    Static,
+    Enabled,
+    EnabledRuntime,
+    Linked,
+    LinkedRuntime,
+    Alias,
+    Masked,
+    MaskedRuntime,
+    Disabled,
+    Indirect,
+    Generated,
+    Transient,
+    Bad,
+    Unknown,
 }
 
-#[derive(Debug)]
-pub enum SystemServiceError {
-    EmptyServiceName,
-    DuplicateService(String),
-    EmptyEventSubject,
-    Io(std::io::Error),
-    CorruptLine(usize),
-}
-
-impl fmt::Display for SystemServiceError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl UnitState {
+    pub fn parse(s: &str) -> Self {
+        match s.trim() {
+            "static" => Self::Static,
+            "enabled" => Self::Enabled,
+            "enabled-runtime" => Self::EnabledRuntime,
+            "linked" => Self::Linked,
+            "linked-runtime" => Self::LinkedRuntime,
+            "alias" => Self::Alias,
+            "masked" => Self::Masked,
+            "masked-runtime" => Self::MaskedRuntime,
+            "disabled" => Self::Disabled,
+            "indirect" => Self::Indirect,
+            "generated" => Self::Generated,
+            "transient" => Self::Transient,
+            "bad" => Self::Bad,
+            _ => Self::Unknown,
+        }
+    }
+    pub fn as_str(&self) -> &'static str {
         match self {
-            Self::EmptyServiceName => write!(f, "service name must not be empty"),
-            Self::DuplicateService(id) => write!(f, "duplicate service {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
-            Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
+            Self::Static => "static",
+            Self::Enabled => "enabled",
+            Self::EnabledRuntime => "enabled-runtime",
+            Self::Linked => "linked",
+            Self::LinkedRuntime => "linked-runtime",
+            Self::Alias => "alias",
+            Self::Masked => "masked",
+            Self::MaskedRuntime => "masked-runtime",
+            Self::Disabled => "disabled",
+            Self::Indirect => "indirect",
+            Self::Generated => "generated",
+            Self::Transient => "transient",
+            Self::Bad => "bad",
+            Self::Unknown => "unknown",
         }
+    }
+    /// Whether the unit will be started at boot (barring dependencies).
+    pub fn enabled_at_boot(&self) -> bool {
+        matches!(
+            self,
+            Self::Enabled
+                | Self::EnabledRuntime
+                | Self::Linked
+                | Self::LinkedRuntime
+                | Self::Static
+                | Self::Indirect
+                | Self::Alias
+        )
     }
 }
 
-impl std::error::Error for SystemServiceError {}
-
-pub struct SystemService {
-    pub name: String,
-    services: BTreeMap<String, Service>,
-    events: BTreeMap<String, Event>,
+impl fmt::Display for UnitState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
-impl SystemService {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            services: BTreeMap::new(),
-            events: BTreeMap::new(),
+/// A catalog entry: unit file + its vendor preset.
+#[derive(Debug, Clone)]
+pub struct CatalogEntry {
+    pub unit_file: String,
+    pub state: UnitState,
+    pub preset: Option<String>,
+}
+
+/// The unit-file catalog.
+#[derive(Debug, Default)]
+pub struct Catalog {
+    pub entries: BTreeMap<String, CatalogEntry>,
+}
+
+impl Catalog {
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+    pub fn get(&self, unit: &str) -> Option<&CatalogEntry> {
+        self.entries.get(unit)
+    }
+    pub fn by_state(&self, state: UnitState) -> Vec<&CatalogEntry> {
+        self.entries.values().filter(|e| e.state == state).collect()
+    }
+    pub fn enabled_at_boot(&self) -> Vec<&CatalogEntry> {
+        self.entries
+            .values()
+            .filter(|e| e.state.enabled_at_boot())
+            .collect()
+    }
+    pub fn masked(&self) -> Vec<&CatalogEntry> {
+        self.entries
+            .values()
+            .filter(|e| matches!(e.state, UnitState::Masked | UnitState::MaskedRuntime))
+            .collect()
+    }
+    pub fn search(&self, needle: &str) -> Vec<&CatalogEntry> {
+        let n = needle.to_lowercase();
+        self.entries
+            .values()
+            .filter(|e| e.unit_file.to_lowercase().contains(&n))
+            .collect()
+    }
+    pub fn state_counts(&self) -> BTreeMap<UnitState, usize> {
+        let mut m = BTreeMap::new();
+        for e in self.entries.values() {
+            *m.entry(e.state).or_insert(0) += 1;
         }
+        m
     }
+}
 
-    pub fn add_service(&mut self, item: Service) -> Result<(), SystemServiceError> {
-        if item.name.trim().is_empty() {
-            return Err(SystemServiceError::EmptyServiceName);
+/// Parse `systemctl list-unit-files` output.
+/// Format: `UNIT FILE<spaces>STATE<spaces>PRESET` with a header line
+/// and possibly a footer line ("N unit files listed.").
+pub fn parse_list_unit_files(text: &str) -> Catalog {
+    let mut cat = Catalog::default();
+    for line in text.lines() {
+        let t = line.trim_end();
+        if t.trim().is_empty() {
+            continue;
         }
-        let id = item.id.clone();
-        if self.services.contains_key(&id) {
-            return Err(SystemServiceError::DuplicateService(id.clone()));
+        // skip header and footer
+        if t.starts_with("UNIT FILE") || t.contains("unit files listed") {
+            continue;
         }
-        self.services.insert(id, item);
-        Ok(())
-    }
-
-    pub fn service_count(&self) -> usize {
-        self.services.len()
-    }
-
-    pub fn get_service(&self, id: &str) -> Option<&Service> {
-        self.services.get(id)
-    }
-
-    pub fn add_event(&mut self, event: Event) -> Result<(), SystemServiceError> {
-        if event.subject.trim().is_empty() {
-            return Err(SystemServiceError::EmptyEventSubject);
-        }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
-    }
-
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn services(&self) -> impl Iterator<Item = &Service> {
-        self.services.values()
-    }
-
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.services.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, SystemServiceError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(SystemServiceError::Io(e)),
+        // columns are whitespace-separated; unit file names contain no
+        // spaces, state is one token, preset is rest (may be "-")
+        let mut it = t.split_whitespace();
+        let (Some(unit), Some(state), preset) = (it.next(), it.next(), it.next()) else {
+            continue;
         };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || SystemServiceError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_service(Service {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
-                }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
-                }
-                _ => return Err(bad()),
+        let preset = preset.filter(|p| *p != "-").map(str::to_string);
+        cat.entries.insert(
+            unit.to_string(),
+            CatalogEntry {
+                unit_file: unit.to_string(),
+                state: UnitState::parse(state),
+                preset,
+            },
+        );
+    }
+    cat
+}
+
+/// Fetch the live catalog via `systemctl list-unit-files`.
+/// Honors SIGMAOS_LIST_UNIT_FILES fixture override.
+pub fn load_catalog() -> std::io::Result<Catalog> {
+    if let Ok(f) = std::env::var("SIGMAOS_LIST_UNIT_FILES") {
+        let text = fs::read_to_string(Path::new(&f))?;
+        return Ok(parse_list_unit_files(&text));
+    }
+    let out = Command::new(systemctl())
+        .args(["list-unit-files", "--no-legend", "--no-pager"])
+        .output()?;
+    if !out.status.success() {
+        return Err(std::io::Error::other("systemctl list-unit-files failed"));
+    }
+    Ok(parse_list_unit_files(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// Live `systemctl is-enabled <unit>` → normalized state string.
+pub fn is_enabled(unit: &str) -> Option<String> {
+    let out = Command::new(systemctl())
+        .args(["is-enabled", unit])
+        .output()
+        .ok()?;
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+/// Compare catalog state vs live is-enabled (drift detection).
+/// Returns units whose live state differs from catalog state.
+pub fn drift(cat: &Catalog) -> Vec<(String, UnitState, String)> {
+    let mut out = vec![];
+    for (name, e) in &cat.entries {
+        if let Some(live) = is_enabled(name) {
+            let live_state = UnitState::parse(&live);
+            if live_state != UnitState::Unknown && live_state != e.state {
+                out.push((name.clone(), e.state, live));
             }
         }
-        Ok(store)
     }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
-    fn sample_service(id: &str, name: &str) -> Service {
-        Service {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
-        }
+    static LOCK: Mutex<()> = Mutex::new(());
+
+    const SAMPLE: &str = "UNIT FILE                                STATE           PRESET\n\
+        dbus.service                              static          -\n\
+        cron.service                              enabled         enabled\n\
+        man-db.timer                              disabled        enabled\n\
+        getty@.service                            static          -\n\
+        systemd-oomd.service                      masked-runtime  enabled\n\
+        cups.path                                 masked          enabled\n\
+        6 unit files listed.\n";
+
+    #[test]
+    fn parse_sample() {
+        let c = parse_list_unit_files(SAMPLE);
+        assert_eq!(c.len(), 6);
+        assert_eq!(c.get("dbus.service").unwrap().state, UnitState::Static);
+        assert_eq!(
+            c.get("cron.service").unwrap().preset.as_deref(),
+            Some("enabled")
+        );
+        assert_eq!(c.get("man-db.timer").unwrap().state, UnitState::Disabled);
+        assert_eq!(c.get("cups.path").unwrap().state, UnitState::Masked);
     }
 
     #[test]
-    fn test_create() {
-        let m = SystemService::new("SystemService");
-        assert_eq!(m.name, "SystemService");
-        assert_eq!(m.service_count(), 0);
-        assert_eq!(m.event_count(), 0);
+    fn state_queries() {
+        let c = parse_list_unit_files(SAMPLE);
+        assert_eq!(c.by_state(UnitState::Masked).len(), 1);
+        assert!(c
+            .masked()
+            .iter()
+            .any(|e| e.unit_file == "systemd-oomd.service"));
+        // static units count as boot-enabled per systemctl semantics
+        assert!(c
+            .enabled_at_boot()
+            .iter()
+            .any(|e| e.unit_file == "dbus.service"));
+        assert_eq!(c.search("getty").len(), 1);
+        let counts = c.state_counts();
+        assert_eq!(counts[&UnitState::Static], 2);
     }
 
     #[test]
-    fn test_add_service() {
-        let mut m = SystemService::new("SystemService");
-        m.add_service(sample_service("a1", "Alpha")).unwrap();
-        assert_eq!(m.service_count(), 1);
-        assert!(m.get_service("a1").is_some());
+    fn enabled_at_boot_semantics() {
+        assert!(UnitState::Enabled.enabled_at_boot());
+        assert!(UnitState::Static.enabled_at_boot());
+        assert!(!UnitState::Disabled.enabled_at_boot());
+        assert!(!UnitState::Masked.enabled_at_boot());
+        assert!(!UnitState::Generated.enabled_at_boot());
     }
 
     #[test]
-    fn test_empty_name_rejected() {
-        let mut m = SystemService::new("SystemService");
-        assert!(m.add_service(sample_service("x", "   ")).is_err());
-    }
-
-    #[test]
-    fn test_duplicate_rejected() {
-        let mut m = SystemService::new("SystemService");
-        m.add_service(sample_service("x", "One")).unwrap();
-        assert!(m.add_service(sample_service("x", "Two")).is_err());
-    }
-
-    #[test]
-    fn test_event_validation() {
-        let mut m = SystemService::new("SystemService");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
-        };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
-        };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
+    fn load_from_fixture() {
+        let _g = LOCK.lock().unwrap();
+        let tmp = std::env::temp_dir().join("sig-svc-cat.txt");
+        fs::write(&tmp, SAMPLE).unwrap();
+        std::env::set_var("SIGMAOS_LIST_UNIT_FILES", &tmp);
+        let c = load_catalog().unwrap();
+        assert_eq!(c.len(), 6);
+        std::env::remove_var("SIGMAOS_LIST_UNIT_FILES");
+        let _ = fs::remove_file(&tmp);
     }
 }
