@@ -16,7 +16,7 @@ fn usage() -> ! {
     std::process::exit(2);
 }
 
-fn print_entries<'a>(v: Vec<&'a lib::CatalogEntry>) {
+fn print_entries(v: Vec<&lib::CatalogEntry>) {
     for e in v {
         let preset = e.preset.as_deref().unwrap_or("-");
         println!("{:<45} {:<18} {}", e.unit_file, e.state, preset);
