@@ -291,7 +291,7 @@ mod tests {
 
     #[test]
     fn load_from_fixture() {
-        let _g = LOCK.lock().unwrap();
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = std::env::temp_dir().join("sig-svc-cat.txt");
         fs::write(&tmp, SAMPLE).unwrap();
         std::env::set_var("SIGMAOS_LIST_UNIT_FILES", &tmp);
