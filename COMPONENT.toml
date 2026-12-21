@@ -3,7 +3,7 @@ name = "SigmaOS-system-service"
 tier = 2
 stability = "beta"
 language = "rust"
-description = "System service component for SigmaOS"
+description = "system-service — systemd unit-file catalog"
 upstream = []
 
 [contract]
