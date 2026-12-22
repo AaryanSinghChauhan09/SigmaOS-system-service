@@ -4,7 +4,7 @@
 
 ## 1. Current Working Status
 
-- **Description:** System service component for SigmaOS
+- **Description:** system-service — systemd unit-file catalog
 - **Working State:** **Implemented & Tested**
 - **Component Metadata:** Name `SigmaOS-system-service` · Version `0.1.0` · Kind `system_core` · Category `System Services`
 - **Declared Maturity:** `Implemented` | **Active Registry (`COMPONENTS-ACTIVE.toml`):** No
