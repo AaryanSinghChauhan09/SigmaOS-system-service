@@ -1,6 +1,6 @@
 # SigmaOS-system-service
 
-- **Description:** system-service — systemd unit-file catalog
+- **Description:** Systemd unit-file catalog
 - **Language:** rust · **Maturity:** Implemented
 - **Implementation:** Rust crate — 2 source file(s), ~429 non-empty LOC
 - **Tests:** `tests/` present

@@ -4,7 +4,7 @@ System service component for SigmaOS
 
 ## Overview
 
-`SigmaOS-system-service` — system-service — systemd unit-file catalog. It follows the fleet-wide
+`SigmaOS-system-service` — Systemd unit-file catalog. It follows the fleet-wide
 engineering principles: single responsibility, fail-fast errors, secure
 defaults, AAA-tested code, and SigmaOS identity only.
 

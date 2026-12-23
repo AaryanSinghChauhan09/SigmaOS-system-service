@@ -3,7 +3,7 @@ name = "SigmaOS-system-service"
 tier = 2
 stability = "beta"
 language = "rust"
-description = "system-service — systemd unit-file catalog"
+description = "Systemd unit-file catalog"
 license = "GPL-3.0-or-later"
 upstream = []
 

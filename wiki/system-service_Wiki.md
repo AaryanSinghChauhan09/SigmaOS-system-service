@@ -1,6 +1,6 @@
 # SigmaOS-system-service Component Wiki
 
-system-service — systemd unit-file catalog
+Systemd unit-file catalog
 
 ## Component contract
 
